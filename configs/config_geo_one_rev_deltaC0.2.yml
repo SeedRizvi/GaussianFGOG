@@ -33,8 +33,8 @@ propagator_truth_settings:
   solar_radiation_pressure: false # Disabled for simplicity
   atmospheric_drag: false  # Negligible at GEO
   relativity_effect: false  # Disabled for simplicity
-  srpCoef: 1.0
-  srpArea: 10.0
+  srpCoef: 1.5
+  srpArea: 20.0
   dragCoef: 2.0
   dragArea: 5.0
   satMass: 1000.0
