@@ -651,7 +651,7 @@ if __name__ == '__main__':
     import argparse
     
     parser = argparse.ArgumentParser(description='Run Factor Graph Optimisation')
-    parser.add_argument('--config', type=str, default='configs/config_geo_realistic.yml',
+    parser.add_argument('--config', type=str, default='configs/config_geo_one_rev_deltaRIC0.5.yml',
                        help='Path to orbit propagator config file')
     parser.add_argument('--max-iters', type=int, default=None,
                        help='Maximum optimisation iterations')
