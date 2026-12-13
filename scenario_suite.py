@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the interim FGO/BLS/EKF comparison suite and writes interim_suite.json.
+"""Runs the FGO/BLS/EKF scenario suite and writes per-seed results as JSON.
 
 Five scenarios x three manoeuvre configs x {FGO, BLS, EKF} x {-B, -G} x N seeds.
 Q is recalibrated per scenario (5x per-step RMS mismatch) before the solves.
@@ -17,9 +17,9 @@ import sys
 import numpy as np
 import yaml
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+ROOT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(ROOT)
-sys.path.insert(0, os.path.abspath(ROOT))
+sys.path.insert(0, ROOT)
 
 import mc_fgo
 import mc_bls
@@ -36,7 +36,7 @@ from calibrate_q_ric import measure_ric_mismatch
 BASE = 'configs/config_geo_one_rev_delta{}.yml'
 CFGS = ['RIC0', 'I0.2', 'RIC0.5']
 MAX_ITERS = 300
-CFG_DIR = '/tmp/interim_suite_cfg'
+CFG_DIR = '/tmp/scenario_suite_cfg'
 
 SCEN = {
     'baseline':  dict(title='Baseline — 2-body + J2, 1.15 day arc'),
@@ -265,7 +265,7 @@ def main():
                     help='merge results into this existing JSON instead of replacing it')
     ap.add_argument('--modes', nargs='*', default=['B', 'G'])
     ap.add_argument('--configs', nargs='*', default=CFGS)
-    ap.add_argument('--out', default='report_data/interim_suite/interim_suite.json')
+    ap.add_argument('--out', default='report_data/scenario_suite.json')
     a = ap.parse_args()
     if a.tstar_sweep:
         a.scenarios = register_tstar_sweep(a.tstar_sigmas)
