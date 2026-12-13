@@ -71,6 +71,36 @@ def register_q_sweep(bases=None, mults=None):
     return names
 
 
+DV_SIGMAS = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 1.75, 2.0]
+DV_SIGMA_FLOOR = 1e-6   # sigma = 0 would make P0 singular; same RNG draws are consumed
+
+
+def register_dv_sweep(values=None, base='baseline'):
+    """Initial-guess / prior sigma on delta-v, over one force model."""
+    names = []
+    for v in (values if values is not None else DV_SIGMAS):
+        k = f'{base}_dv{v:g}'
+        b = dict(SCEN[base]); b.pop('title', None)
+        SCEN[k] = dict(b, dv_sigma=max(float(v), DV_SIGMA_FLOOR),
+                       title=f'{base}, sigma_dv = {v:g} m/s')
+        names.append(k)
+    return names
+
+
+TSTAR_SIGMAS = [60, 90, 120, 150, 180, 210, 240, 270]
+
+
+def register_tstar_sweep(values=None, base='baseline'):
+    """Initial-guess / prior sigma on t*, over one force model."""
+    names = []
+    for v in (values if values is not None else TSTAR_SIGMAS):
+        k = f'{base}_ts{v:g}'
+        b = dict(SCEN[base]); b.pop('title', None)
+        SCEN[k] = dict(b, tstar_sigma=float(v), title=f'{base}, sigma_t* = {v:g} s')
+        names.append(k)
+    return names
+
+
 def register_eps_sweep(values=None):
     """Gaussian pulse width scenarios. Epsilon enters the estimator only, not truth."""
     names = []
@@ -144,6 +174,10 @@ def build_config(scen, cfg, q_pos=None, q_vel=None):
         c['fgo_parameters']['process_noise_position'] = [float(v) for v in q_pos]
         c['fgo_parameters']['process_noise_velocity'] = [float(v) for v in q_vel]
     c['fgo_parameters']['max_iterations'] = MAX_ITERS
+    if 'tstar_sigma' in s:
+        c['manoeuvre_parameters']['t_star_initial_error'] = s['tstar_sigma']
+    if 'dv_sigma' in s:
+        c['manoeuvre_parameters']['dv_initial_error'] = s['dv_sigma']
     if 'epsilon' in s:
         c['manoeuvre_parameters']['epsilon'] = s['epsilon']
 
@@ -209,6 +243,12 @@ def main():
     ap.add_argument('--arc-sweep', action='store_true')
     ap.add_argument('--eps-sweep', action='store_true')
     ap.add_argument('--q-sweep', action='store_true')
+    ap.add_argument('--dv-sweep', action='store_true')
+    ap.add_argument('--tstar-sweep', action='store_true')
+    ap.add_argument('--tstar-sigmas', nargs='*', type=float, default=None,
+                    help='t* guess/prior sigmas in s (default: %s)' % TSTAR_SIGMAS)
+    ap.add_argument('--dv-sigmas', nargs='*', type=float, default=None,
+                    help='delta-v guess/prior sigmas in m/s (default: %s)' % DV_SIGMAS)
     ap.add_argument('--q-mults', nargs='*', type=float, default=None,
                     help='Q multipliers relative to the shipped 5x-RMS value '
                          '(default: %s)' % Q_MULTS)
@@ -227,7 +267,11 @@ def main():
     ap.add_argument('--configs', nargs='*', default=CFGS)
     ap.add_argument('--out', default='report_data/interim_suite/interim_suite.json')
     a = ap.parse_args()
-    if a.q_sweep:
+    if a.tstar_sweep:
+        a.scenarios = register_tstar_sweep(a.tstar_sigmas)
+    elif a.dv_sweep:
+        a.scenarios = register_dv_sweep(a.dv_sigmas)
+    elif a.q_sweep:
         a.scenarios = register_q_sweep(a.q_bases, a.q_mults)
     elif a.eps_sweep:
         a.scenarios = register_eps_sweep(a.eps)
