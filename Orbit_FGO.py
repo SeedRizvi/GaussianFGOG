@@ -20,8 +20,17 @@ FD_DV_STEP = 1e-4
 # Perturbation for t* in F_man_mat. Sized to the Gaussian pulse width
 # `epsilon` (config: manoeuvre_parameters/epsilon), not to t* itself.
 # The FD step must shift the pulse by a measurable fraction of its shape.
-# 0.01 s = 0.033% of epsilon=30s.
+# 0.01 s = 0.01% of epsilon=100s.
 FD_TSTAR_STEP = 0.01
+
+# --- opt() termination -------------------------------------------------------
+# rel_pred is the linear model's predicted cost reduction as a fraction of the
+# current cost: 1e-3..1e-1 while progressing, ~1e-11 once converged.
+CONV_REL_PRED = 1e-8
+# Stagnation backstop: stop if the cost has improved by less than
+# STALL_REL_TOL over the last STALL_WINDOW iterations combined.
+STALL_WINDOW = 10
+STALL_REL_TOL = 1e-8
 
 
 def fd_state_step(state_component: float) -> float:
@@ -99,34 +108,32 @@ class SatelliteOrbitFGO:
                  ground_stations: list,
                  dt: float = 60.0,
                  x0: np.array = None,
+                 P0: np.array = None,
                  use_range: bool = True,
                  meas_per_station: int = None,
                  manoeuvres=None,
                  epsilon: float = 0.5,
-                 use_substep: bool = False):
+                 gmst0: float = 0.0):
         
         self.ground_stations = ground_stations
         self.n_stations = len(ground_stations)
         self.use_range = use_range
         
-        # Auto-detect measurement type based on data size
         if meas_per_station is None:
-            total_meas = len(meas)
-            # Try to figure out if we have 2 (az/el) or 3 (az/el/range) measurements
-            if total_meas % (self.n_stations * 3) == 0:
-                self.meas_per_station = 3
-                self.use_range = True
-                print("Detected 3 measurements per station (azimuth, elevation, range)")
-            elif total_meas % (self.n_stations * 2) == 0:
-                self.meas_per_station = 2
-                self.use_range = False
-                print("Detected 2 measurements per station (azimuth, elevation only)")
-            else:
-                raise ValueError(f"Cannot determine measurement type from data size {total_meas}")
+            self.meas_per_station = 3 if use_range else 2
         else:
             self.meas_per_station = meas_per_station
-            
-        self.N = len(meas) // (self.n_stations * self.meas_per_station)
+            self.use_range = (meas_per_station == 3)
+
+        if R.shape[0] != self.meas_per_station:
+            raise ValueError(f"R is {R.shape[0]}x{R.shape[1]} but "
+                             f"meas_per_station={self.meas_per_station}")
+
+        block = self.n_stations * self.meas_per_station
+        if len(meas) % block != 0:
+            raise ValueError(f"len(meas)={len(meas)} is not a multiple of "
+                             f"{block} (n_stations x meas_per_station)")
+        self.N = len(meas) // block
         self.dt = dt
         
         self.prop_dt = self.dt
@@ -136,22 +143,13 @@ class SatelliteOrbitFGO:
         self.J2 = 1.08262668e-3
         self.R_earth = 6378137.0
         self.omega_earth = 7.2921159e-5
+        self.gmst0 = gmst0  # GMST at the arc epoch, t = 0
 
         self.meas = meas
         self.q_pos_ric = np.array(q_pos_ric, dtype=float)
         self.q_vel_ric = np.array(q_vel_ric, dtype=float)
         
-        # Handle R matrix for different measurement types
-        # TODO: Confirm if needed, or just remove
-        if self.use_range and R.shape[0] == 2:
-            # Extend R matrix for range measurements
-            R_extended = np.eye(3)
-            R_extended[:2, :2] = R
-            R_extended[2, 2] = 100.0**2  # TODO: 100m range noise (ADJUSTABLE)
-            self.S_R_inv = la.inv(la.cholesky(R_extended))
-            print(f"Extended R matrix for range with 100m std dev")
-        else:
-            self.S_R_inv = la.inv(la.cholesky(R))
+        self.S_R_inv = la.inv(la.cholesky(R))
 
         self.states = np.zeros((self.N, 6))
         if x0 is not None:
@@ -159,7 +157,6 @@ class SatelliteOrbitFGO:
 
         # Gaussian impulse manoeuvre parameters
         self.epsilon = epsilon
-        self.use_substep = use_substep
         if manoeuvres is not None and len(manoeuvres) > 0:
             self.manoeuvres = manoeuvres
             self.n_manoeuvres = len(manoeuvres)
@@ -173,21 +170,36 @@ class SatelliteOrbitFGO:
             self.man_params[4*j:4*j+3] = man['delta_v']
             self.man_params[4*j+3] = man['t_star']
 
+        # Prior on the augmented initial parameters, frozen at construction
+        self.n_prior = 6 + self.n_man_params
+        if P0 is None:
+            raise ValueError('P0 is required; build it with build_P0()')
+        P0 = np.asarray(P0, dtype=float)
+        if P0.shape != (self.n_prior, self.n_prior):
+            raise ValueError(f'P0 must be {self.n_prior}x{self.n_prior} for '
+                             f'{self.n_manoeuvres} manoeuvre(s), got {P0.shape}')
+        self.S_P0_inv = la.inv(la.cholesky(P0, lower=True))
+        self.gamma = np.concatenate([self.states[0].copy(),
+                                     self.man_params.copy()])
+
         self.create_init_state()
 
     def compute_S_Q_inv(self, state):
-        """Compute S_Q_inv = inv(chol(Q)) for a given state.
+        """Compute S_Q_inv = inv(chol(Q, lower=True)) for a given state.
 
         Rotates the RIC position and velocity process noise into ECI
         using the orbital state, then creates the full 6x6 Q matrix.
+
+        q_pos_ric / q_vel_ric are per-axis STANDARD DEVIATIONS (m, m/s)
+        from the config.
         """
         T = eci_to_ric_rotation_matrix(state)
-        Q_pos_eci = T.T @ np.diag(self.q_pos_ric) @ T
-        Q_vel_eci = T.T @ np.diag(self.q_vel_ric) @ T
+        Q_pos_eci = T.T @ np.diag(self.q_pos_ric ** 2) @ T
+        Q_vel_eci = T.T @ np.diag(self.q_vel_ric ** 2) @ T
         Q = np.zeros((6, 6))
         Q[:3, :3] = Q_pos_eci
         Q[3:, 3:] = Q_vel_eci
-        return la.inv(la.cholesky(Q))
+        return la.inv(la.cholesky(Q, lower=True))
 
     def create_init_state(self):
         for i in range(1, self.N):
@@ -222,16 +234,6 @@ class SatelliteOrbitFGO:
 
         return np.concatenate([v, a_total])
 
-    def _needs_substep(self, t_start, t_end):
-        """Check if interval overlaps with any manoeuvre's 3-sigma Gaussian window."""
-        for j in range(self.n_manoeuvres):
-            t_star = self.man_params[4*j+3]
-            window_lo = t_star - 3 * self.epsilon
-            window_hi = t_star + 3 * self.epsilon
-            if t_start < window_hi and t_end > window_lo:
-                return True
-        return False
-
     def _rk4_step(self, state, t, dt):
         """Single RK4 step with time-aware dynamics."""
         k1 = self.orbital_dynamics(state, t)
@@ -241,11 +243,7 @@ class SatelliteOrbitFGO:
         return state + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
 
     def prop_one_timestep(self, state, t_start=None):
-        """Propagate state by one timestep using RK4 integration.
-
-        When t_start is provided and manoeuvres exist, uses adaptive sub-stepping
-        near manoeuvre epochs to resolve the narrow Gaussian pulse.
-        """
+        """Propagate state by one timestep using RK4 integration."""
         going_out = state.copy()
         dt = self.prop_dt
 
@@ -255,17 +253,7 @@ class SatelliteOrbitFGO:
             else:
                 t_current = None
 
-            if t_current is not None and self.n_manoeuvres > 0 and \
-               self.use_substep and self._needs_substep(t_current, t_current + dt):
-                # Adaptive sub-stepping: use small steps to resolve Gaussian
-                sub_dt = self.epsilon / 5.0
-                n_sub = int(ceil(dt / sub_dt))
-                sub_dt = dt / n_sub  # Exact division
-                t_sub = t_current
-                for _ in range(n_sub):
-                    going_out = self._rk4_step(going_out, t_sub, sub_dt)
-                    t_sub += sub_dt
-            elif t_current is not None:
+            if t_current is not None:
                 going_out = self._rk4_step(going_out, t_current, dt)
             else:
                 # No time info: original behaviour (no Gaussian term)
@@ -290,7 +278,7 @@ class SatelliteOrbitFGO:
         """Compute azimuth, elevation, and optionally range"""
         lat, lon, alt = r_station_llh
         
-        theta = self.omega_earth * t
+        theta = self.gmst0 + self.omega_earth * t
         
         R_ecef_to_eci = np.array([
             [cos(theta), -sin(theta), 0],
@@ -416,13 +404,17 @@ class SatelliteOrbitFGO:
         H_size = n_meas * 6
         F_size = 36
         F_man_size = 6 * self.n_man_params  # entries per manoeuvre Jacobian block
-        nnz_entries = (2 * F_size + F_man_size) * (self.N - 1) + H_size * self.N * self.n_stations
+        nnz_entries = ((2 * F_size + F_man_size) * (self.N - 1)
+                       + H_size * self.N * self.n_stations
+                       + self.n_prior * self.n_prior)
         data_l = np.zeros(nnz_entries)
         row_l = np.zeros(nnz_entries, dtype=int)
         col_l = np.zeros(nnz_entries, dtype=int)
         t_e = 0
 
-        n_rows = 6 * (self.N - 1) + self.N * self.n_stations * self.meas_per_station
+        n_rows = (6 * (self.N - 1)
+                  + self.N * self.n_stations * self.meas_per_station
+                  + self.n_prior)
         n_cols = 6 * self.N + self.n_man_params
 
         for i in range(1, self.N):
@@ -454,6 +446,19 @@ class SatelliteOrbitFGO:
                     dense_2_sp_lists(mat, row_offset, self.state_idx(i))
                 t_e += H_size
 
+        prior_row = n_rows - self.n_prior
+        blk = self.S_P0_inv[:, :6]
+        n_b = blk.size
+        data_l[t_e:t_e+n_b], row_l[t_e:t_e+n_b], col_l[t_e:t_e+n_b] = \
+            dense_2_sp_lists(blk, prior_row, 0)
+        t_e += n_b
+        if self.n_man_params > 0:
+            blk = self.S_P0_inv[:, 6:]
+            n_b = blk.size
+            data_l[t_e:t_e+n_b], row_l[t_e:t_e+n_b], col_l[t_e:t_e+n_b] = \
+                dense_2_sp_lists(blk, prior_row, self.man_param_col_start())
+            t_e += n_b
+
         return sp.csr_matrix((data_l[:t_e], (row_l[:t_e], col_l[:t_e])),
                              shape=(n_rows, n_cols))
 
@@ -468,7 +473,9 @@ class SatelliteOrbitFGO:
         else:
             state_data = self.states
         
-        y = np.zeros(6 * (self.N - 1) + self.N * self.n_stations * self.meas_per_station)
+        y = np.zeros(6 * (self.N - 1)
+                     + self.N * self.n_stations * self.meas_per_station
+                     + self.n_prior)
         
         for i in range(1, self.N):
             t_start = (i - 1) * self.dt
@@ -513,6 +520,9 @@ class SatelliteOrbitFGO:
                 y_start = self.meas_idx(i) + s_idx * self.meas_per_station
                 y[y_start:y_start+len(residual)] = self.S_R_inv @ residual
 
+        p = np.concatenate([state_data[0], self.man_params])
+        y[-self.n_prior:] = self.S_P0_inv @ (self.gamma - p)
+
         # Restore manoeuvre params if we temporarily changed them
         if saved_man_params is not None:
             self.man_params = saved_man_params
@@ -547,19 +557,31 @@ class SatelliteOrbitFGO:
     def opt(self, max_iters=50, verbose=True):
         '''
         Build the Jacobian matrix (L) and residual vector (y) for the current
-        state, solve the regularised normal equations for the best linear step
-        that minimises y, and move in that direction. Repeat until convergence.
-        (Levenberg-Marquardt damped Gauss-Newton with backtracking line search.)
+        state, solve the normal equations for the best linear step that
+        minimises y, and move in that direction. Repeat until convergence.
+        (Gauss-Newton with a backtracking line search.)
 
         Backtracking line search: the dynamics are nonlinear, so trying
         scales 1, 1/2, 1/4, ... exploits the fact that smaller steps sit
         closer to the linearisation point, where the quadratic model is more
-        accurate. The first scale whose actual cost reduction covers >= 25%
-        of the predicted reduction is accepted.
+        accurate. The search stops at the first scale whose actual cost
+        reduction covers >= 25% of the predicted reduction, but the scale
+        actually taken is the lowest-cost one found, which may be a larger
+        scale tried earlier.
+
+        Termination: CONV_REL_PRED on the model's predicted relative cost
+        reduction is the convergence test, with a windowed stagnation backstop
+        (STALL_WINDOW / STALL_REL_TOL) and the max_iters / lambda ceilings.
+        Both tests are ratios of costs, hence invariant to the whitening scales.
+
+        lambda_reg no longer damps the solve; it only counts consecutive line
+        search failures, so lambda_reg > 1e10 bails out after ~16 of them.
         '''
         finished = False
+        converged = False
         num_iters = 0
         lambda_reg = 1e-6
+        cost_history = []
         
         while not finished:
             L = self.create_L()
@@ -570,15 +592,15 @@ class SatelliteOrbitFGO:
                 print(f'Iteration {num_iters}: cost = {current_cost:.2e}')
             
             M = L.T @ L
-            M_reg = M + lambda_reg * sp.eye(M.shape[0])
             Lty = L.T @ y
             
             try:
-                delta_x = spla.spsolve(M_reg, Lty)
+                delta_x = spla.spsolve(M, Lty)
             except:
                 if verbose:
-                    print(f'Solver failed, increasing regularization')
-                lambda_reg *= 10
+                    print(f'Solver failed on iteration {num_iters}')
+                # Undamped, so the retry is identical: bail rather than spin.
+                finished = True
                 continue
             
             scale = 1.0
@@ -604,7 +626,6 @@ class SatelliteOrbitFGO:
                         ratio = 0
                     
                     if ratio > 0.25 and next_cost < current_cost:
-                        best_scale = scale
                         break
                     
                 except Exception as e:
@@ -614,11 +635,15 @@ class SatelliteOrbitFGO:
                 if scale < 1e-10:
                     break
             
+            rel_pred_red = None
             if best_scale > 0:
                 self.update_state(delta_x * best_scale)
                 
-                if best_cost < current_cost * 0.9:
-                    lambda_reg = max(lambda_reg * 0.5, 1e-10)
+                lambda_reg = max(lambda_reg * 0.5, 1e-10)
+                
+                pred_y = y - L @ (delta_x * best_scale)
+                rel_pred_red = ((current_cost - float(pred_y.T @ pred_y))
+                                / current_cost)
                 
                 if verbose:
                     print(f'  delta norm: {la.norm(delta_x * best_scale):.2e}, scale: {best_scale:.3f}')
@@ -629,13 +654,27 @@ class SatelliteOrbitFGO:
             
             num_iters += 1
             
-            if la.norm(delta_x * best_scale) < 1e-3 or num_iters >= max_iters:
+            cost_history.append(best_cost)
+            if len(cost_history) > STALL_WINDOW + 1:
+                cost_history.pop(0)
+            
+            # The linear model has nothing left to promise.
+            if rel_pred_red is not None and rel_pred_red < CONV_REL_PRED:
+                converged = True
                 finished = True
             
-            if best_cost >= current_cost * 0.999 and num_iters > 5:
-                if verbose:
-                    print(f'Converged: no significant improvement')
-                break
+            # Or it keeps promising and never delivers.
+            if len(cost_history) == STALL_WINDOW + 1 and cost_history[0] > 0:
+                window_red = (cost_history[0] - best_cost) / cost_history[0]
+                if window_red < STALL_REL_TOL:
+                    converged = True
+                    finished = True
+            
+            if num_iters >= max_iters or lambda_reg > 1e10:
+                finished = True
+
+            self.num_iters = num_iters
+            self.converged = converged
         
         if verbose:
             print(f'\nOptimisation finished after {num_iters} iterations')

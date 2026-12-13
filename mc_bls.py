@@ -25,6 +25,7 @@ from fgo_pipeline import (load_config_parameters,
                           simulate_measurements, plot_fgo_results)
 from Orbit_FGO import eci_to_ric, ric_to_eci
 from Orbit_BLS import SatelliteOrbitBLS
+from Orbit_EKF import build_P0
 # from Orbit_BLS_STM import SatelliteOrbitBLS_STM as SatelliteOrbitBLS
 from mc_fgo import (propagate_truth, build_summary, print_summary,
                     CONFIG_DEFS, DEFAULT_N_SEEDS)
@@ -56,8 +57,9 @@ def run_bls_seed(seed, truth_states, times, dt, ground_stations, params,
     measurements, R = simulate_measurements(
         truth_states, times, ground_stations,
         params['measurement_noise_deg'],
-        use_range=True,
+        use_range=params['use_range'],
         range_noise_m=params['range_noise_m'],
+        gmst0=params['gmst0'],
     )
 
     x0 = truth_states[0].copy()
@@ -77,12 +79,18 @@ def run_bls_seed(seed, truth_states, times, dt, ground_stations, params,
         manoeuvres = [{'delta_v': dv_guess, 't_star': t_star_guess}]
         dv_guess_err_ric = eci_to_ric(dv_noise, manoeuvre_state)
 
+    P0 = build_P0(
+        0 if manoeuvres is None else len(manoeuvres),
+        params['initial_pos_error'], params['initial_vel_error'],
+        params['dv_initial_error'], params['t_star_initial_error'],
+    )
+
     bls = SatelliteOrbitBLS(
         measurements, R,
         params['q_pos_ric'], params['q_vel_ric'],
-        ground_stations, dt, x0=x0,
-        use_range=True, manoeuvres=manoeuvres,
-        epsilon=params['epsilon'],
+        ground_stations, dt, x0=x0, P0=P0,
+        use_range=params['use_range'], manoeuvres=manoeuvres,
+        epsilon=params['epsilon'], gmst0=params['gmst0'],
     )
 
     # Log initial guesses
@@ -133,6 +141,9 @@ def run_bls_seed(seed, truth_states, times, dt, ground_stations, params,
         'vel_std':   float(np.std(vel_errors)),
         'vel_max':   float(np.max(vel_errors)),
         'runtime_s': float(runtime),
+        'n_iters':   int(bls.num_iters),
+        'converged': bool(bls.converged),
+        'rigid_dev': None,   # BLS/EKF produce a rigid trajectory by construction
     }
 
     # Delta-v and t* errors (only for BLS-G with manoeuvres)
@@ -166,7 +177,7 @@ def run_bls_seed(seed, truth_states, times, dt, ground_stations, params,
         'times': times,
         'dt': dt,
         'ground_stations': ground_stations,
-        'use_range': True,
+        'use_range': params['use_range'],
         't_star_true': t_star_true,
     }
     if mode == 'BLS-G' and manoeuvres is not None and delta_v_ric is not None:
@@ -290,15 +301,16 @@ def main():
                                               dtype=float),
             'q_vel_ric':             np.array(config_params['process_noise_vel'],
                                               dtype=float),
+            'use_range':             config_params['use_range'],
             'measurement_noise_deg': config_params['measurement_noise_deg'],
             'range_noise_m':         config_params['range_noise_m'],
             'initial_pos_error':     config_params['initial_pos_error'],
             'initial_vel_error':     config_params['initial_vel_error'],
-            'dv_initial_error':      config_params.get('dv_initial_error', 0.1),
-            't_star_initial_error':  config_params.get('t_star_initial_error',
-                                                       120.0),
-            'epsilon':               config_params.get('epsilon', 0.5),
+            'dv_initial_error':      config_params['dv_initial_error'],
+            't_star_initial_error':  config_params['t_star_initial_error'],
+            'epsilon':               config_params['epsilon'],
             'max_iterations':        config_params['max_iterations'],
+            'gmst0':                 config_params['gmst0'],
         }
 
         for mode in modes:

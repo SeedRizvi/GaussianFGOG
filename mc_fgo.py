@@ -18,7 +18,6 @@ Usage:
 import argparse
 import os
 import time
-import re
 import numpy as np
 import pandas as pd
 import yaml
@@ -26,6 +25,7 @@ import yaml
 from fgo_pipeline import (load_propagator_output, load_config_parameters,
                           simulate_measurements, plot_fgo_results)
 from Orbit_FGO import SatelliteOrbitFGO, eci_to_ric, ric_to_eci
+from Orbit_EKF import build_P0
 from propagator import OrbitPropagator
 
 
@@ -72,11 +72,14 @@ def propagate_truth(config_path, tag):
     duration = config_params['pm_duration']
     prop = OrbitPropagator("orbDetHOUSE")
 
+    # Per-process so mc_fgo/mc_bls/mc_ekf can run the same config concurrently.
+    uid = f"{tag}_{os.getpid()}"
+
     if delta_v_ric is not None:
         delta_v_ric = np.array(delta_v_ric, dtype=float)
 
         pre_csv = prop.propagate(config_path,
-                                 output_file=f"mc_fgo_truth_pre_{tag}.csv")
+                                 output_file=f"mc_fgo_truth_pre_{uid}.csv")
         df_pre = pd.read_csv(pre_csv)
 
         manoeuvre_state = df_pre[['x', 'y', 'z', 'vx', 'vy', 'vz']] \
@@ -94,37 +97,37 @@ def propagate_truth(config_path, tag):
         ]
 
         with open(config_path, 'r') as f:
-            raw = f.read()
-
-        with open(config_path, 'r') as f:
             config_post = yaml.safe_load(f)
-        mjd_start_new = config_post['scenario_parameters']['MJD_end']
+        # Start the post arc where the pre arc actually ended, which is the last
+        # dt sample at or before MJD_end, not MJD_end itself.
+        mjd_start_new = (config_post['scenario_parameters']['MJD_start']
+                         + t_star_true / 86400.0)
         mjd_end_new = mjd_start_new + duration
 
-        state_str = '[' + ', '.join(f'{v}' for v in new_state) + ']'
-        raw = re.sub(r'(initial_state:\s*)\[.*?\]', rf'\1{state_str}',
-                     raw, flags=re.DOTALL)
-        raw = re.sub(r'(MJD_start:\s*)[\d.]+', rf'\g<1>{mjd_start_new}',
-                     raw)
-        raw = re.sub(r'(MJD_end:\s*)[\d.]+', rf'\g<1>{mjd_end_new}',
-                     raw)
+        # Edit the parsed config, not the raw text: a regex on the text only
+        # matches flow-style `initial_state: [...]` and silently does nothing
+        # on block-style YAML, which propagates the post arc from the wrong state.
+        config_post['initial_orbtial_parameters']['initial_state'] = \
+            [float(v) for v in new_state]
+        config_post['scenario_parameters']['MJD_start'] = mjd_start_new
+        config_post['scenario_parameters']['MJD_end'] = mjd_end_new
 
-        tmp_cfg = f'/tmp/mc_fgo_post_{tag}.yml'
+        tmp_cfg = f'/tmp/mc_fgo_post_{uid}.yml'
         with open(tmp_cfg, 'w') as f:
-            f.write(raw)
+            yaml.safe_dump(config_post, f)
 
         post_csv = prop.propagate(tmp_cfg,
-                                  output_file=f"mc_fgo_truth_post_{tag}.csv")
+                                  output_file=f"mc_fgo_truth_post_{uid}.csv")
         os.remove(tmp_cfg)
 
         df_post = pd.read_csv(post_csv)
         df_post['tSec'] = df_post['tSec'] + df_pre['tSec'].iloc[-1]
         df_combined = pd.concat([df_pre, df_post.iloc[1:]], ignore_index=True)
-        csv_path = os.path.abspath(f"out/mc_fgo_truth_{tag}.csv")
+        csv_path = os.path.abspath(f"out/mc_fgo_truth_{uid}.csv")
         df_combined.to_csv(csv_path, index=False)
     else:
         csv_path = prop.propagate(config_path,
-                                  output_file=f"mc_fgo_truth_{tag}.csv")
+                                  output_file=f"mc_fgo_truth_{uid}.csv")
         delta_v_ric = None
         delta_v_eci = None
         manoeuvre_state = None
@@ -139,6 +142,16 @@ def propagate_truth(config_path, tag):
 # Single FGO solve
 # ---------------------------------------------------------------------------
 
+def rigid_dev(fgo):
+    """RMS gap between the FGO trajectory and a rigid propagation of its own solution."""
+    s = np.zeros_like(fgo.states)
+    s[0] = fgo.states[0]
+    for i in range(1, fgo.N):
+        s[i] = fgo.prop_one_timestep(s[i - 1], (i - 1) * fgo.dt)
+    d = np.linalg.norm(fgo.states[:, :3] - s[:, :3], axis=1)
+    return float(np.sqrt(np.mean(d ** 2)))
+
+
 def run_fgo_seed(seed, truth_states, times, dt, ground_stations, params,
                  delta_v_ric, delta_v_eci, manoeuvre_state, t_star_true,
                  mode, config_tag):
@@ -152,8 +165,9 @@ def run_fgo_seed(seed, truth_states, times, dt, ground_stations, params,
     measurements, R = simulate_measurements(
         truth_states, times, ground_stations,
         params['measurement_noise_deg'],
-        use_range=True,
+        use_range=params['use_range'],
         range_noise_m=params['range_noise_m'],
+        gmst0=params['gmst0'],
     )
 
     x0 = truth_states[0].copy()
@@ -173,12 +187,18 @@ def run_fgo_seed(seed, truth_states, times, dt, ground_stations, params,
         manoeuvres = [{'delta_v': dv_guess, 't_star': t_star_guess}]
         dv_guess_err_ric = eci_to_ric(dv_noise, manoeuvre_state)
 
+    P0 = build_P0(
+        0 if manoeuvres is None else len(manoeuvres),
+        params['initial_pos_error'], params['initial_vel_error'],
+        params['dv_initial_error'], params['t_star_initial_error'],
+    )
+
     fgo = SatelliteOrbitFGO(
         measurements, R,
         params['q_pos_ric'], params['q_vel_ric'],
-        ground_stations, dt, x0=x0,
-        use_range=True, manoeuvres=manoeuvres,
-        epsilon=params['epsilon'],
+        ground_stations, dt, x0=x0, P0=P0,
+        use_range=params['use_range'], manoeuvres=manoeuvres,
+        epsilon=params['epsilon'], gmst0=params['gmst0'],
     )
 
     # Log initial guesses
@@ -229,6 +249,9 @@ def run_fgo_seed(seed, truth_states, times, dt, ground_stations, params,
         'vel_std':   float(np.std(vel_errors)),
         'vel_max':   float(np.max(vel_errors)),
         'runtime_s': float(runtime),
+        'n_iters':   int(fgo.num_iters),
+        'converged': bool(fgo.converged),
+        'rigid_dev': rigid_dev(fgo),
     }
 
     # Delta-v and t* errors (only for FGO-G with manoeuvres)
@@ -262,7 +285,7 @@ def run_fgo_seed(seed, truth_states, times, dt, ground_stations, params,
         'times': times,
         'dt': dt,
         'ground_stations': ground_stations,
-        'use_range': True,
+        'use_range': params['use_range'],
         't_star_true': t_star_true,
     }
     if mode == 'FGO-G' and manoeuvres is not None and delta_v_ric is not None:
@@ -349,6 +372,8 @@ def build_summary(df):
             'config':          cfg,
             'mode':            mode,
             'n_seeds':         len(grp),
+            'n_converged':     (int(grp['converged'].dropna().sum())
+                                if grp['converged'].notna().any() else None),
             'pos_rms_mean':    grp['pos_rms'].mean(),
             'pos_rms_std':     grp['pos_rms'].std(),
             'vel_rms_mean':    grp['vel_rms'].mean(),
@@ -356,6 +381,13 @@ def build_summary(df):
             'runtime_mean':    grp['runtime_s'].mean(),
             'runtime_std':     grp['runtime_s'].std(),
         }
+
+        it_vals = grp['n_iters'].dropna()
+        row['iters_mean']   = it_vals.mean()   if len(it_vals) else None
+        row['iters_median'] = it_vals.median() if len(it_vals) else None
+        row['iters_max']    = it_vals.max()    if len(it_vals) else None
+        rd_vals = grp['rigid_dev'].dropna() if 'rigid_dev' in grp else []
+        row['rigid_dev_mean'] = rd_vals.mean() if len(rd_vals) else None
 
         dv_vals = grp['dv_err_norm'].dropna()
         ts_vals = grp['t_star_error'].dropna()
@@ -475,15 +507,16 @@ def main():
                                               dtype=float),
             'q_vel_ric':             np.array(config_params['process_noise_vel'],
                                               dtype=float),
+            'use_range':             config_params['use_range'],
             'measurement_noise_deg': config_params['measurement_noise_deg'],
             'range_noise_m':         config_params['range_noise_m'],
             'initial_pos_error':     config_params['initial_pos_error'],
             'initial_vel_error':     config_params['initial_vel_error'],
-            'dv_initial_error':      config_params.get('dv_initial_error', 0.1),
-            't_star_initial_error':  config_params.get('t_star_initial_error',
-                                                       120.0),
-            'epsilon':               config_params.get('epsilon', 0.5),
+            'dv_initial_error':      config_params['dv_initial_error'],
+            't_star_initial_error':  config_params['t_star_initial_error'],
+            'epsilon':               config_params['epsilon'],
             'max_iterations':        config_params['max_iterations'],
+            'gmst0':                 config_params['gmst0'],
         }
 
         for mode in modes:

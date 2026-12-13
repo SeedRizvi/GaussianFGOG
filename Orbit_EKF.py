@@ -4,6 +4,24 @@ from math import pi
 from Orbit_FGO import SatelliteOrbitFGO, eci_to_ric_rotation_matrix
 
 
+def build_P0(n_manoeuvres, sigma_pos, sigma_vel,
+             sigma_dv=None, sigma_tstar=None):
+    """Create initial covariance matrix from standard deviations in config."""
+    if n_manoeuvres > 0 and (sigma_dv is None or sigma_tstar is None):
+        raise ValueError('sigma_dv and sigma_tstar are required when '
+                         'n_manoeuvres > 0')
+
+    n_aug = 6 + 4 * n_manoeuvres
+    P0 = np.zeros((n_aug, n_aug))
+    P0[:3, :3] = np.eye(3) * sigma_pos ** 2
+    P0[3:6, 3:6] = np.eye(3) * sigma_vel ** 2
+    for j in range(n_manoeuvres):
+        b = 6 + 4 * j
+        P0[b:b+3, b:b+3] = np.eye(3) * sigma_dv ** 2
+        P0[b+3, b+3] = sigma_tstar ** 2
+    return P0
+
+
 class SatelliteOrbitEKF(SatelliteOrbitFGO):
     """Extended Kalman Filter orbit state estimator.
 
@@ -18,12 +36,13 @@ class SatelliteOrbitEKF(SatelliteOrbitFGO):
 
     def __init__(self, meas, R, q_pos_ric, q_vel_ric, ground_stations,
                  dt=60.0, x0=None, P0=None, use_range=True,
-                 meas_per_station=None, manoeuvres=None, epsilon=0.5):
+                 meas_per_station=None, manoeuvres=None, epsilon=0.5,
+                 gmst0=0.0):
 
         # Parent sets up physics, noise, manoeuvre params, constants, etc.
         super().__init__(meas, R, q_pos_ric, q_vel_ric, ground_stations,
-                         dt, x0, use_range, meas_per_station, manoeuvres,
-                         epsilon)
+                         dt, x0, P0, use_range, meas_per_station, manoeuvres,
+                         epsilon, gmst0=gmst0)
 
         # Reconstruct R covariance from parent's S_R_inv = inv(chol(R))
         L_R = la.inv(self.S_R_inv)
@@ -32,30 +51,18 @@ class SatelliteOrbitEKF(SatelliteOrbitFGO):
         # Augmented state dimension
         self.n_aug = 6 + self.n_man_params
 
-        # Initial covariance
-        if P0 is not None:
-            self.P0 = P0.copy()
-        else:
-            self.P0 = self._default_P0()
+        # Initial covariance (validated by the parent)
+        self.P0 = np.asarray(P0, dtype=float).copy()
 
         self.covariances = np.zeros((self.N, 6, 6))
 
-
-    def _default_P0(self):
-        P0 = np.zeros((self.n_aug, self.n_aug))
-        P0[:3, :3] = np.eye(3) * 1000.0**2
-        P0[3:6, 3:6] = np.eye(3) * 1.0**2
-        for j in range(self.n_manoeuvres):
-            b = 6 + 4 * j
-            P0[b:b+3, b:b+3] = np.eye(3) * 0.5**2
-            P0[b+3, b+3] = 120.0**2
-        return P0
-
     def compute_Q(self, state):
-        """6x6 process noise covariance in ECI (rotated from RIC)."""
+        """6x6 process noise covariance in ECI (rotated from RIC).
+        q_pos_ric / q_vel_ric are per-axis standard deviations.
+        """
         T = eci_to_ric_rotation_matrix(state)
-        Q_pos_eci = T.T @ np.diag(self.q_pos_ric) @ T
-        Q_vel_eci = T.T @ np.diag(self.q_vel_ric) @ T
+        Q_pos_eci = T.T @ np.diag(self.q_pos_ric ** 2) @ T
+        Q_vel_eci = T.T @ np.diag(self.q_vel_ric ** 2) @ T
         Q = np.zeros((6, 6))
         Q[:3, :3] = Q_pos_eci
         Q[3:, 3:] = Q_vel_eci

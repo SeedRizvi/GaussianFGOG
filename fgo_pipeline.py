@@ -11,6 +11,17 @@ import yaml
 from math import pi, atan2, sin, cos, sqrt
 import matplotlib.pyplot as plt
 from Orbit_FGO import SatelliteOrbitFGO, ric_to_eci, eci_to_ric, eci_to_ric_rotation_matrix
+from Orbit_EKF import build_P0
+
+
+def gmst_rad(mjd_ut1):
+    """Greenwich mean sidereal time (radians). Matches SOFA iauGmst06 to 0.04 arcsec."""
+    mjd0 = np.floor(mjd_ut1)
+    Tu = (mjd0 - 51544.5) / 36525.0
+    g = (24110.54841 + 8640184.812866 * Tu
+         + 0.093104 * Tu ** 2 - 6.2e-6 * Tu ** 3)
+    g += 1.00273790935 * (mjd_ut1 - mjd0) * 86400.0
+    return np.deg2rad((g % 86400.0) / 240.0) % (2 * np.pi)
 
 
 def load_propagator_output(csv_path):
@@ -26,7 +37,8 @@ def load_propagator_output(csv_path):
 def simulate_measurements(states, times, ground_stations, 
                           measurement_noise_deg=0.01,
                           use_range=True,
-                          range_noise_m=100.0):
+                          range_noise_m=100.0,
+                          gmst0=0.0):
     """
     Simulate azimuth/elevation and optionally range measurements from ground stations
     
@@ -51,8 +63,8 @@ def simulate_measurements(states, times, ground_stations,
     for i, (state, t) in enumerate(zip(states, times)):
         for lat, lon, alt in ground_stations:
             # Compute measurements
-            az, el, rng = compute_measurements_full(state[:3], (lat, lon, alt), t, 
-                                                   omega_earth, R_earth)
+            az, el, rng = compute_measurements_full(state[:3], (lat, lon, alt), t,
+                                                   omega_earth, R_earth, gmst0)
             
             # Add measurement noise
             az_meas = az + np.random.normal(0, angle_noise_rad)
@@ -78,12 +90,13 @@ def simulate_measurements(states, times, ground_stations,
     return measurements, R
 
 
-def compute_measurements_full(r_sat_eci, station_llh, t, omega_earth, R_earth):
+def compute_measurements_full(r_sat_eci, station_llh, t, omega_earth, R_earth,
+                              gmst0=0.0):
     """Compute azimuth, elevation, and range from ground station to satellite"""
     lat, lon, alt = station_llh
     
-    # Earth rotation angle
-    theta = omega_earth * t
+    # Earth rotation angle; gmst0 is GMST at the arc epoch (t = 0)
+    theta = gmst0 + omega_earth * t
     
     # Rotation matrix from ECEF to ECI
     R_ecef_to_eci = np.array([
@@ -135,43 +148,49 @@ def load_config_parameters(config_path):
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
 
-    # Default parameters
-    params = {
-        'use_range': True,
-        'measurement_noise_deg': 0.00278,
-        'range_noise_m': 100.0,
-        'process_noise_pos': [0.01, 0.01, 0.01],
-        'process_noise_vel': [0.001, 0.001, 0.001],
-        'initial_pos_error': 1000.0,
-        'initial_vel_error': 1.0,
-        'max_iterations': 50,
-        'delta_v_ric': None,
-        'pm_duration': 0.85,
-        'epsilon': 0.5,
-        'dv_initial_error': 0.5,
-        't_star_initial_error': 120.0
-    }
+    # Required keys as (internal name, config name). No silent defaults: values
+    # that affect results must be stated in the config that documents the run.
+    REQUIRED_FGO = [
+        ('use_range', 'use_range'),
+        ('measurement_noise_deg', 'measurement_noise_deg'),
+        ('range_noise_m', 'range_noise_m'),
+        ('process_noise_pos', 'process_noise_position'),
+        ('process_noise_vel', 'process_noise_velocity'),
+        ('initial_pos_error', 'initial_position_error'),
+        ('initial_vel_error', 'initial_velocity_error'),
+    ]
+    REQUIRED_MANOEUVRE = [
+        ('delta_v_ric', 'delta_v_ric'),
+        ('pm_duration', 'pm_duration'),
+        ('epsilon', 'epsilon'),
+        ('dv_initial_error', 'dv_initial_error'),
+        ('t_star_initial_error', 't_star_initial_error'),
+    ]
 
-    # Load from config if available (defaults come from the `params` dict above)
-    if 'fgo_parameters' in config:
-        fgo_params = config['fgo_parameters']
-        params['use_range'] = fgo_params.get('use_range', params['use_range'])
-        params['measurement_noise_deg'] = fgo_params.get('measurement_noise_deg', params['measurement_noise_deg'])
-        params['range_noise_m'] = fgo_params.get('range_noise_m', params['range_noise_m'])
-        params['process_noise_pos'] = fgo_params.get('process_noise_position', params['process_noise_pos'])
-        params['process_noise_vel'] = fgo_params.get('process_noise_velocity', params['process_noise_vel'])
-        params['initial_pos_error'] = fgo_params.get('initial_position_error', params['initial_pos_error'])
-        params['initial_vel_error'] = fgo_params.get('initial_velocity_error', params['initial_vel_error'])
-        params['max_iterations'] = fgo_params.get('max_iterations', params['max_iterations'])
+    def read_required(section, section_name, pairs):
+        missing = [name for _, name in pairs if name not in section]
+        if missing:
+            raise KeyError(f"{config_path}: '{section_name}' is missing required "
+                           f"key(s): {', '.join(missing)}")
+        return {internal: section[name] for internal, name in pairs}
 
-    # Load manoeuvre parameters if available
+    if 'fgo_parameters' not in config:
+        raise KeyError(f"{config_path}: missing required section "
+                       f"'fgo_parameters'")
+
+    fgo_params = config['fgo_parameters']
+    params = read_required(fgo_params, 'fgo_parameters', REQUIRED_FGO)
+    params['max_iterations'] = fgo_params.get('max_iterations', 50)
+    params['mjd_start'] = config['scenario_parameters']['MJD_start']
+    params['gmst0'] = float(gmst_rad(params['mjd_start']))
+
+    # Manoeuvre section is optional, but must be complete when present
     if 'manoeuvre_parameters' in config:
-        manoeuvre_params = config['manoeuvre_parameters']
-        params['delta_v_ric'] = manoeuvre_params.get('delta_v_ric', params['delta_v_ric'])
-        params['pm_duration'] = manoeuvre_params.get('pm_duration', params['pm_duration'])
-        params['epsilon'] = manoeuvre_params.get('epsilon', params['epsilon'])
-        params['dv_initial_error'] = manoeuvre_params.get('dv_initial_error', params['dv_initial_error'])
-        params['t_star_initial_error'] = manoeuvre_params.get('t_star_initial_error', params['t_star_initial_error'])
+        params.update(read_required(config['manoeuvre_parameters'],
+                                    'manoeuvre_parameters',
+                                    REQUIRED_MANOEUVRE))
+    else:
+        params.update({internal: None for internal, _ in REQUIRED_MANOEUVRE})
 
     # Load ground stations if available
     ground_stations = None
@@ -187,18 +206,15 @@ def load_config_parameters(config_path):
 
 
 def run_fgo_with_propagator(config_path,
-                           use_range=None,
                            max_iterations=None,
                            verbose=True,
                            use_gaussian_estimation=True,
-                           use_substep=False,
                            epsilon_override=None):
     """
     Complete pipeline: propagate orbit, simulate measurements, run FGO
 
     Args:
         config_path: Path to orbit propagator config file
-        use_range: Whether to use range measurements (None to load from config)
         max_iterations: Maximum optimisation iterations (None to load from config)
         verbose: Print progress information
         use_gaussian_estimation: If True, use Gaussian impulse approximation to
@@ -221,7 +237,7 @@ def run_fgo_with_propagator(config_path,
     ground_stations = config_stations
 
     # Override config with CLI arguments if provided
-    use_range = use_range if use_range is not None else config_params['use_range']
+    use_range = config_params['use_range']
     max_iterations = max_iterations if max_iterations is not None else config_params['max_iterations']
     delta_v_ric = config_params['delta_v_ric']
 
@@ -233,6 +249,7 @@ def run_fgo_with_propagator(config_path,
     initial_pos_error = config_params['initial_pos_error']
     initial_vel_error = config_params['initial_vel_error']
     duration = config_params['pm_duration']
+    gmst0 = config_params['gmst0']
 
     from propagator import OrbitPropagator
     prop = OrbitPropagator("orbDetHOUSE")
@@ -318,8 +335,9 @@ def run_fgo_with_propagator(config_path,
         if use_range:
             print(f"   Range noise: {range_noise_m} metres")
     
-    measurements, R = simulate_measurements(truth_states, times, ground_stations, 
-                                           measurement_noise_deg, use_range, range_noise_m)
+    measurements, R = simulate_measurements(truth_states, times, ground_stations,
+                                           measurement_noise_deg, use_range, range_noise_m,
+                                           gmst0=gmst0)
     
     # Step 4: Setup process noise
     q_pos_ric = np.array(process_noise_pos, dtype=float)
@@ -344,8 +362,9 @@ def run_fgo_with_propagator(config_path,
     
     # Step 6: Run FGO
     manoeuvres = None
-    epsilon = epsilon_override if epsilon_override is not None else config_params.get('epsilon', 0.5)
-    dv_initial_error = config_params.get('dv_initial_error', 0.5)
+    epsilon = epsilon_override if epsilon_override is not None else config_params['epsilon']
+    dv_initial_error = config_params['dv_initial_error']
+    t_star_initial_error = config_params['t_star_initial_error']
 
     t_star_true = None
     if delta_v_eci is not None and first_csv_path is not None:
@@ -356,7 +375,6 @@ def run_fgo_with_propagator(config_path,
         # Create initial guesses with noise (applied in ECI)
         dv_guess = delta_v_eci + np.random.normal(0, dv_initial_error, 3)
 
-        t_star_initial_error = config_params.get('t_star_initial_error', 60.0)
         t_star_guess = t_star_true + np.random.normal(0, t_star_initial_error)
 
         manoeuvres = [{'delta_v': dv_guess, 't_star': t_star_guess}]
@@ -370,10 +388,14 @@ def run_fgo_with_propagator(config_path,
             print(f"     t* true  = {t_star_true:.2f} s")
             print(f"     t* guess = {t_star_guess:.2f} s (error: {t_star_guess - t_star_true:.2f} s)")
 
+    P0 = build_P0(0 if manoeuvres is None else len(manoeuvres),
+                  initial_pos_error, initial_vel_error,
+                  dv_initial_error, t_star_initial_error)
+
     fgo = SatelliteOrbitFGO(measurements, R, q_pos_ric, q_vel_ric,
-                            ground_stations, dt, x0=x0,
+                            ground_stations, dt, x0=x0, P0=P0,
                             use_range=use_range, manoeuvres=manoeuvres, epsilon=epsilon,
-                            use_substep=use_substep)
+                            gmst0=gmst0)
     fgo.opt(max_iters=max_iterations, verbose=verbose)
     
     # Step 7: Compute final errors
@@ -629,18 +651,14 @@ if __name__ == '__main__':
     import argparse
     
     parser = argparse.ArgumentParser(description='Run Factor Graph Optimisation')
-    parser.add_argument('--config', type=str, default='configs/config_geo_realistic.yml',
+    parser.add_argument('--config', type=str, default='configs/config_geo_one_rev_deltaRIC0.5.yml',
                        help='Path to orbit propagator config file')
-    parser.add_argument('--no-range', dest='use_range', action='store_false', default=True,
-                       help='Disable range measurements (range enabled by default)')
     parser.add_argument('--max-iters', type=int, default=None,
                        help='Maximum optimisation iterations')
     parser.add_argument('--quiet', action='store_true',
                        help='Suppress verbose output')
     parser.add_argument('--no-gaussian', dest='use_gaussian', action='store_false', default=True,
                        help='Disable Gaussian impulse estimation (use legacy split-propagation)')
-    parser.add_argument('--substep', dest='use_substep', action='store_true', default=False,
-                       help='Enable sub-stepping near manoeuvre epoch')
     parser.add_argument('--epsilon', type=float, default=None,
                        help='Override Gaussian pulse width epsilon (seconds)')
 
@@ -651,11 +669,9 @@ if __name__ == '__main__':
     # Run FGO pipeline
     results = run_fgo_with_propagator(
         config_path=args.config,
-        use_range=args.use_range,
         max_iterations=args.max_iters,
         verbose=not args.quiet,
         use_gaussian_estimation=args.use_gaussian,
-        use_substep=args.use_substep,
         epsilon_override=args.epsilon
     )
     
