@@ -2,6 +2,7 @@ auxdata/
 orbDetHOUSE/
 to_delete/
 *temp*.yml
+extra/
 
 # Ignore all output files but keep the folder
 out/*
